@@ -44,7 +44,8 @@ FULL_RUN = 2 + 2 + 3 + 2 + 2
 @pytest.fixture
 def cfg(tmp_path, monkeypatch):
     monkeypatch.setenv("BSD_API_KEY", TOKEN)
-    monkeypatch.delenv("BSD_MAX_REQUESTS_PER_DAY", raising=False)    # tests set the budget in config
+    for name in ("BSD_MAX_REQUESTS_PER_DAY", "BSD_MIN_INTERVAL_SECONDS", "BSD_MAX_WORKERS"):
+        monkeypatch.delenv(name, raising=False)                       # tests set these in config
     raw = copy.deepcopy(load_config(CONFIG).raw)
     raw["bsd"].update(league_ids=[1, 2], page_size=200, min_interval_seconds=0, retry_backoff_seconds=0,
                       first_season=1992, detail_first_season=3000)    # stage 1 only; stage 2 tests set it

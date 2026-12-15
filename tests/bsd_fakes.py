@@ -1,6 +1,7 @@
 """A fake BSD API and a fake clock for the backfill tests: no network, no real token."""
 import json
 import re
+import threading
 import urllib.parse
 from datetime import datetime, timedelta, timezone
 
@@ -24,18 +25,26 @@ def events(league, sid, n, year, status="finished", first_id=None):
 
 
 class FakeClock:
-    """UTC time that only moves when the code sleeps (or a test moves it)."""
+    """UTC time that only moves when the code sleeps (or a test moves it). Safe to share
+    between threads; monotonic() is the same time in seconds, for the parallel run's gate."""
 
     def __init__(self, start=datetime(2026, 12, 10, 6, 0, tzinfo=timezone.utc)):
         self.t = start
         self.slept: list[float] = []
+        self._lock = threading.Lock()
 
     def now(self):
-        return self.t
+        with self._lock:
+            return self.t
+
+    def monotonic(self):
+        with self._lock:
+            return self.t.timestamp()
 
     def sleep(self, seconds):
-        self.slept.append(seconds)
-        self.t += timedelta(seconds=seconds)
+        with self._lock:
+            self.slept.append(seconds)
+            self.t += timedelta(seconds=seconds)
 
 
 DETAIL = re.compile(r"/api/v2/events/(\d+)/(stats|player-stats|incidents)/")
@@ -67,10 +76,12 @@ class FakeApi:
         self.fail = fail or (lambda url, n: None)
         self.empty, self.wrong_once = set(empty), set(wrong_once)
         self.calls: list[str] = []
+        self._lock = threading.Lock()              # safe to call from the parallel run's workers
 
     def __call__(self, url, headers, timeout):
-        n = len(self.calls)
-        self.calls.append(url)
+        with self._lock:
+            n = len(self.calls)
+            self.calls.append(url)
         assert headers["Authorization"] == f"Token {TOKEN}"
         failure = self.fail(url, n)
         if isinstance(failure, Exception):
@@ -99,9 +110,10 @@ class FakeApi:
             if not any(e["id"] == event_id for evs in self.events.values() for e in evs):
                 return 404, {}, b'{"detail": "Not found."}'
             answered_id = event_id
-            if event_id in self.wrong_once:
-                self.wrong_once.discard(event_id)
-                answered_id = event_id + 1
+            with self._lock:
+                if event_id in self.wrong_once:
+                    self.wrong_once.discard(event_id)
+                    answered_id = event_id + 1
             return 200, {}, json.dumps(detail_body(kind, answered_id, empty=event_id in self.empty)).encode()
         return 404, {}, b'{"detail": "Not found."}'
 

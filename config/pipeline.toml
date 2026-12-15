@@ -134,7 +134,13 @@ max_requests_per_day = 7500        # default budget = the free tier; counts only
                                    # made elsewhere.
 max_requests_per_day_env = "BSD_MAX_REQUESTS_PER_DAY"   # environment variable that overrides it (depends on the
                                    # deployment's API plan, so it is not a pipeline rule)
-min_interval_seconds = 0.5         # pause between requests
+min_interval_seconds = 0.5         # at least this long between the starts of two requests, across all workers.
+                                   # Mostly politeness: a request usually takes longer, so it rarely adds a wait
+                                   # with one worker; with several it caps total speed (0.1 = 10 requests/s).
+min_interval_seconds_env = "BSD_MIN_INTERVAL_SECONDS"   # environment variable that overrides it (API plan)
+max_workers = 1                    # match-detail requests in flight at once; 1 = one at a time. Season lists
+                                   # and planning always run one at a time.
+max_workers_env = "BSD_MAX_WORKERS"   # environment variable that overrides it (API plan)
 timeout_seconds = 60
 max_retries = 3                    # planner requests (league record, season list): in-run retries
 retry_backoff_seconds = 2          #   with exponential backoff: 2, 4, 8 s

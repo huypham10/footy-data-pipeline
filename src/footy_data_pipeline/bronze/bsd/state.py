@@ -9,19 +9,25 @@ Request rows are committed as soon as they happen, so the budget stays exact eve
 dies mid-job. A job's own update is one statement, made after its files are in place: if the
 process dies in between, the job is still pending and is simply done again.
 
+One connection, guarded by a lock: the parallel match-job runner's worker threads log their
+requests and read the budget while the main thread updates jobs, and every method here holds the
+lock for its whole transaction.
+
 The raw files, not this database, are the data. Losing the database costs no requests: the
 planner marks a new job done when its file is already on disk and passes the job's checks.
 """
 from __future__ import annotations
 
 import fcntl
+import functools
 import os
 import sqlite3
+import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Iterator
+from typing import Collection, Iterator
 
 from ...errors import PipelineError
 
@@ -87,11 +93,21 @@ class Job:
     result: str | None
 
 
+def _locked(method):
+    """Hold the State's lock for the whole method, so threads never share a transaction."""
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+    return wrapper
+
+
 class State:
     def __init__(self, path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
         self.path = path
-        self.con = sqlite3.connect(path)
+        self._lock = threading.RLock()            # re-entrant: some methods call others
+        self.con = sqlite3.connect(path, check_same_thread=False)
         self.con.row_factory = sqlite3.Row
         version = self.con.execute("PRAGMA user_version").fetchone()[0]
         if version == 0:
@@ -101,23 +117,27 @@ class State:
         elif version != SCHEMA_VERSION:
             raise PipelineError(f"{path}: state schema version {version}, this code expects {SCHEMA_VERSION}")
 
+    @_locked
     def close(self) -> None:
         self.con.close()
 
     # --- requests ---
 
+    @_locked
     def log_request(self, job_id, url, started, seconds, status, error, n_bytes) -> None:
         with self.con:
             self.con.execute(
                 "INSERT INTO requests (job_id, url, started_at, seconds, http_status, error, bytes) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?)", (job_id, url, ts(started), seconds, status, error, n_bytes))
 
+    @_locked
     def requests_today(self, now: datetime) -> int:
         midnight = now.astimezone(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
         return self.con.execute("SELECT COUNT(*) FROM requests WHERE started_at >= ?", (ts(midnight),)).fetchone()[0]
 
     # --- jobs ---
 
+    @_locked
     def add_job(self, kind: str, key: str, league_id: int, season_id: int, season_year: int,
                 event_id: int | None = None) -> Job | None:
         """Add a pending job; returns it, or None if a job with this kind and key exists."""
@@ -127,6 +147,7 @@ class State:
                 "VALUES (?, ?, ?, ?, ?, ?, ?)", (kind, key, league_id, season_id, event_id, season_year, PENDING))
         return self.get(kind, key) if cur.rowcount == 1 else None
 
+    @_locked
     def get(self, kind: str, key: str) -> Job | None:
         row = self.con.execute("SELECT * FROM jobs WHERE kind = ? AND key = ?", (kind, key)).fetchone()
         return Job(**dict(row)) if row else None
@@ -141,6 +162,7 @@ class State:
             args += list(season_years)
         return sql, args
 
+    @_locked
     def add_jobs(self, rows: list[tuple]) -> list[Job]:
         """Add many pending jobs in one transaction: rows of (kind, key, league_id, season_id,
         season_year, event_id). Existing ones are left alone. Returns the jobs added."""
@@ -154,15 +176,22 @@ class State:
                     added.append((kind, key))
         return [self.get(kind, key) for kind, key in added]
 
+    @_locked
     def count_jobs(self, kinds: tuple[str, ...], league_id: int, season_id: int) -> int:
         return self.con.execute(
             f"SELECT COUNT(*) FROM jobs WHERE league_id = ? AND season_id = ? AND kind IN ({','.join('?' * len(kinds))})",
             [league_id, season_id, *kinds]).fetchone()[0]
 
-    def next_due(self, kinds: str | tuple[str, ...], now: datetime, league_ids=None, season_years=None) -> Job | None:
-        """The next job to run: pending, or failed with its retry time passed; newest season first."""
+    @_locked
+    def next_due(self, kinds: str | tuple[str, ...], now: datetime, league_ids=None, season_years=None,
+                 exclude: Collection[int] = ()) -> Job | None:
+        """The next job to run: pending, or failed with its retry time passed; newest season first.
+        exclude: job ids to skip (jobs already in flight)."""
         kinds = (kinds,) if isinstance(kinds, str) else tuple(kinds)
         where, args = self._filters(league_ids, season_years)
+        if exclude:
+            where += f" AND job_id NOT IN ({','.join('?' * len(exclude))})"
+            args += list(exclude)
         row = self.con.execute(
             f"SELECT * FROM jobs WHERE kind IN ({','.join('?' * len(kinds))}) "
             f"AND (status = ? OR (status = ? AND retry_at <= ?)){where} "
@@ -170,6 +199,7 @@ class State:
             [*kinds, PENDING, FAILED, ts(now), *args]).fetchone()
         return Job(**dict(row)) if row else None
 
+    @_locked
     def next_retry_at(self, kinds: str | tuple[str, ...], league_ids=None, season_years=None) -> datetime | None:
         kinds = (kinds,) if isinstance(kinds, str) else tuple(kinds)
         where, args = self._filters(league_ids, season_years)
@@ -181,18 +211,21 @@ class State:
     def mark_done(self, job: Job, result: str, now: datetime) -> None:
         self.mark_done_many([(job, result)], now)
 
+    @_locked
     def mark_done_many(self, done: list[tuple[Job, str]], now: datetime) -> None:
         with self.con:
             self.con.executemany(
                 "UPDATE jobs SET status = ?, attempts = 0, retry_at = NULL, last_error = NULL, done_at = ?, "
                 "result = ? WHERE job_id = ?", [(DONE, ts(now), result, job.job_id) for job, result in done])
 
+    @_locked
     def detail_summary(self, league_id: int) -> list[sqlite3.Row]:
         """Per match-detail kind: job counts by status and result, and the earliest season with data."""
         return self.con.execute(
             "SELECT kind, status, result, COUNT(*) AS n, MIN(season_year) AS first_year FROM jobs "
             "WHERE league_id = ? AND kind != 'season' GROUP BY kind, status, result", (league_id,)).fetchall()
 
+    @_locked
     def mark_failed(self, job: Job, error: str, now: datetime, retry_delay_minutes: tuple[float, ...],
                     max_attempts: int, dead: bool = False) -> str:
         """Record a failure. Returns the new status: failed (due again after the next delay) or
@@ -208,6 +241,7 @@ class State:
                              "WHERE job_id = ?", (status, attempts, retry_at, error, job.job_id))
         return status
 
+    @_locked
     def retry_dead(self, kind: str | None = None) -> int:
         """Make dead jobs pending again, with a clean failure count."""
         sql, args = "UPDATE jobs SET status = ?, attempts = 0, retry_at = NULL WHERE status = ?", [PENDING, DEAD]
@@ -216,6 +250,7 @@ class State:
         with self.con:
             return self.con.execute(sql, args).rowcount
 
+    @_locked
     def jobs(self, kind: str | None = None, league_id: int | None = None) -> list[Job]:
         sql, args = "SELECT * FROM jobs WHERE 1 = 1", []
         if kind:

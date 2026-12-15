@@ -57,6 +57,10 @@ first_season = 1992             # start year of the earliest season for match li
 detail_first_season = 2015      # part 2: start year of the earliest season for match detail (see 12.1)
 max_requests_per_day = 7500     # default = the free tier; the API's 429 is the real stop
 max_requests_per_day_env = "BSD_MAX_REQUESTS_PER_DAY"   # env var that overrides it (depends on the API plan)
+min_interval_seconds = 0.5      # at least this long between the starts of two requests, across all workers
+min_interval_seconds_env = "BSD_MIN_INTERVAL_SECONDS"   # env var that overrides it (depends on the API plan)
+max_workers = 1                 # match-detail requests in flight at once; 1 = one at a time (section 6)
+max_workers_env = "BSD_MAX_WORKERS"   # env var that overrides it (depends on the API plan)
 max_retries = 3                 # planner requests: in-run retries (section 5)
 retry_backoff_seconds = 2       #   with backoff 2, 4, 8 s
 max_attempts = 5                # jobs: failures before a job is dead
@@ -73,7 +77,14 @@ played = ["finished", "aet", "penalties"]
 void   = ["canceled", "cancelled", "postponed", "abandoned", "unresolved"]
 ```
 
-Base URL, page size, timeout, pacing and the token's environment variable stay as they are now.
+Base URL, page size, timeout and the token's environment variable stay as they are now.
+
+**Config or environment.** Settings that change the data fetched (leagues, seasons, statuses)
+and the failure policy (retries, attempts, delays) are config only. The three settings that
+depend on what the account's API plan allows (daily budget, pacing, workers) have a default in
+config that suits the free tier, and an environment variable, named in config, that overrides
+it. A value that isn't a positive number (a positive whole number for budget and workers; zero
+or more for pacing) stops the run with a message naming where it came from.
 `unresolved` is void because the old config treated it as final but never as played.
 
 ## 4. Definitions
@@ -167,8 +178,36 @@ ending, so a one-minute retry happens in the same run.
 5. An empty response is still a **done** job, so it's never requested again. The count of
    empty jobs per season shows where coverage really starts.
 
+**Parallel match jobs** (added 2026-12-15, after subscribing to a paid plan)
+
+With `max_workers` above 1, match jobs run in a pool of that many threads. Season jobs and
+planning stay one at a time: they're a few hundred requests, and a season's pages depend on
+each other. With `max_workers = 1` the runner is the one-at-a-time loop above, unchanged.
+
+- **Who does what.** The main thread hands out due jobs in the usual order, skipping jobs
+  already in flight, and keeps at most `max_workers` in flight. A worker makes the request,
+  checks the response and writes the file (temporary file, then move), as in the steps above.
+  It returns the outcome; the main thread marks the job done or failed. So only the main thread
+  changes jobs. The order is the usual one for handing out, but jobs can finish out of order.
+- **Requests are still all recorded.** Each worker has its own client, so each request is stored
+  with its own job id. The state database has one connection, guarded by a lock, so workers and
+  the main thread never use it at the same time.
+- **Shared limits.** All workers' clients share one gate:
+  - pacing: at least `min_interval_seconds` between the starts of any two requests, so it caps
+    total speed (0.1 s = at most 10 requests a second, however many workers);
+  - budget: the daily count and `--max-requests` include requests in flight, so neither is
+    ever exceeded;
+  - a 429 with a short `Retry-After` pauses every worker until it has passed, not only the one
+    that got it.
+- **Stopping.** When a worker hits the budget, the daily quota, a 401/403 or any unexpected
+  error, the main thread hands out no more jobs, lets the requests in flight finish and records
+  their outcomes, then stops with the first such error, as the one-at-a-time runner would.
+  Ctrl-C does the same without recording outcomes. A job whose outcome wasn't recorded is still
+  pending or failed, so the next run requests it again: at most `max_workers` repeated requests.
+- **How many workers** BSD accepts isn't documented. Start with 4 and watch the log for 429s.
+
 **Pacing and budget**
-- At least `min_interval_seconds` between requests, as now.
+- At least `min_interval_seconds` between the starts of two requests, across all workers.
 - Before each request, the runner counts today's requests (UTC) in the `requests` table and
   stops at `max_requests_per_day`. Two runs on the same day share the budget.
 - That count sees only this pipeline's requests, so it's set to the full free tier (7,500)
@@ -287,6 +326,15 @@ incidents/<league>/<season>/<event_id>.json
   - void matches get no detail jobs;
   - empty responses are done and recorded as empty;
   - the token appears in no file, row or log.
+- **Parallel match jobs, against a fake API that is safe to call from several threads:**
+  - a run with several workers saves the same files and leaves the same job states as a run
+    with one;
+  - every request is recorded once, with the job it belongs to;
+  - the daily budget and `--max-requests` are never exceeded, even with requests in flight;
+  - a short 429 pauses every worker; pacing spaces request starts across workers;
+  - a 401, the budget or a crash in one worker stops the run once the others' requests have
+    finished, and no partial file is left;
+  - invalid values for the three plan-dependent settings stop the run with a clear message.
 
 ## 10. Later: the current season
 

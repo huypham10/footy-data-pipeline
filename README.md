@@ -120,7 +120,7 @@ Where a setting lives depends on what it is:
 | Kind of setting | Where | Examples |
 |---|---|---|
 | Rules and scope: anything that changes the data produced | `config/pipeline.toml`, committed | points per result, tie-breakers, column maps, sources, `league_ids`, `first_season`, retry policy |
-| Secrets, and values tied to where the pipeline runs or which account it uses | Environment variables (or `.env` locally), with a default in config where there is one | `BSD_API_KEY`, `BSD_MAX_REQUESTS_PER_DAY` |
+| Secrets, and values tied to where the pipeline runs or which account it uses | Environment variables (or `.env` locally), with a default in config where there is one | `BSD_API_KEY`, `BSD_MAX_REQUESTS_PER_DAY`, `BSD_MAX_WORKERS`, `BSD_MIN_INTERVAL_SECONDS` |
 | Choices for one run | Command-line flags | `--league`, `--season`, `--max-requests`, `--full-refresh` |
 
 Rules never come from the environment: the output must depend only on the input and what's in git. An environment override is added only when a second environment actually needs a different value; the config file names each variable (e.g. `[bsd].token_env`), so no variable name is hard-coded.
@@ -138,6 +138,8 @@ It needs a free API token in the environment variable `BSD_API_KEY`. Locally, pu
 
 The daily request budget defaults to `max_requests_per_day` in `[bsd]` (7,500, the free tier). It depends on the API plan, not on the pipeline's rules, so a deployment can override it with the environment variable `BSD_MAX_REQUESTS_PER_DAY` (in the environment or in `.env`); a value that isn't a positive whole number stops the run.
 
+Match detail can be fetched several requests at a time. `max_workers` (default 1: one at a time) and `min_interval_seconds` (default 0.5: the least time between the starts of two requests, across all workers, so it caps total speed) also depend on the plan, and are overridden by `BSD_MAX_WORKERS` and `BSD_MIN_INTERVAL_SECONDS`. On a paid plan, for example `BSD_MAX_WORKERS=4` and `BSD_MIN_INTERVAL_SECONDS=0.1` (at most 10 requests a second). Season lists and planning always run one at a time. All workers share the daily budget (counting requests in flight, so it's never exceeded), and a short 429 pauses all of them. If one worker hits the budget, the quota or a refused token, the others finish their requests and the run stops. How many workers BSD accepts isn't documented: start with 4 and watch the log for 429s.
+
 ```bash
 env/bin/python -m footy_data_pipeline ingest backfill                       # plan and fetch, within today's budget
 env/bin/python -m footy_data_pipeline ingest backfill --league 1 --season 2024   # a trial: one league, one season
@@ -147,7 +149,7 @@ env/bin/python -m footy_data_pipeline ingest retry-dead                     # ma
 ```
 
 - Work is split into jobs (one per season's match list, then one per match and kind of detail), kept in `data/bronze/bsd/state.sqlite` with every request made. A run can stop at any point (budget, Ctrl-C, crash) and the next one carries on; only one runs at a time.
-- Order: match lists before match detail; within each, newest season first, then lowest league id. When a job was planned doesn't matter, so to finish one league or season first, run with `--league` / `--season`.
+- Order: match lists before match detail; within each, newest season first, then lowest league id. When a job was planned doesn't matter, so to finish one league or season first, run with `--league` / `--season`. With several workers, match-detail jobs are handed out in this order but can finish slightly out of it.
 - Raw responses are stored unchanged in `data/bronze/bsd/` (league records, season lists, match pages). If the state file is lost, the next run rebuilds the job list from those files without re-downloading them, but the request history (when and from which URL each file was fetched) exists only in the state file.
 - A season is saved only if its pages agree with each other and every match status is known (`[bsd.statuses]`). A failed season is retried later (after 1, 10, 60, 360 minutes); after 5 failures, or a failure that retrying can't fix (e.g. an unknown status), it is "dead": listed by `status` and in the run's summary, which exits with an error so a scheduled run gets noticed.
 - The match list returns each match in full, 200 per page, so a season costs about two requests. The free allowance is 7,500 requests a day; the run stops when the API answers 429 (quota used up, including requests made outside this pipeline), or at the same 7,500 by its own count (per UTC day across runs), and continues on the next run.

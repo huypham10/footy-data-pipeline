@@ -9,7 +9,9 @@ A run:
   run due season jobs, newest season first
   plan stage 2: for each saved season from detail_first_season on, add a job per played match
                 and match-detail kind ([bsd.detail_endpoints])
-  run due match jobs, newest season first
+  run due match jobs, newest season first; with max_workers > 1 in a thread pool
+  (run_jobs_parallel): the main thread hands out jobs and records outcomes, workers fetch,
+  check and save, and their clients share one Gate (client.py)
   stop when nothing is due (waiting out a retry due within max_wait_seconds), or the budget is
   used up, or the API's daily quota is (429), or on a bad token (401/403)
 
@@ -36,8 +38,10 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 import time
 from collections import Counter
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -45,7 +49,7 @@ from typing import Callable
 
 from ...config import Config
 from ...errors import PipelineError
-from .client import (DETAIL_KINDS, Client, RequestFailed, Settings, StopRun, Transport, read_token,
+from .client import (DETAIL_KINDS, Client, Gate, RequestFailed, Settings, StopRun, Transport, read_token,
                      urllib_transport, utc_now)
 from .matches import DATA, EMPTY, check_saved_detail, fetch_detail
 from .seasons import (check_saved_season, fetch_season, saved_events, season_label, select_seasons,
@@ -111,7 +115,8 @@ def check_filters(settings: Settings, league_ids, season_years) -> tuple[list[in
 
 def backfill(cfg: Config, league_ids: list[int] | None = None, season_years: list[int] | None = None,
              max_requests: int | None = None, transport: Transport = urllib_transport,
-             sleep: Callable[[float], None] = time.sleep, now: Callable[[], datetime] = utc_now) -> BackfillResult:
+             sleep: Callable[[float], None] = time.sleep, now: Callable[[], datetime] = utc_now,
+             monotonic: Callable[[], float] = time.monotonic) -> BackfillResult:
     settings = Settings.from_config(cfg)
     token = read_token(settings)
     leagues, years = check_filters(settings, league_ids, season_years)
@@ -119,11 +124,17 @@ def backfill(cfg: Config, league_ids: list[int] | None = None, season_years: lis
     result = BackfillResult()
     with run_lock(root / LOCK_FILE):
         state = State(root / STATE_FILE)
-        client = Client(settings, token, state, transport=transport, sleep=sleep, now=now, max_requests=max_requests)
-        log.info("backfill: leagues %s, seasons %s, match detail (%s) for those from %s on, budget %s requests a day%s, into %s",
+        client = Client(settings, token, state, transport=transport, sleep=sleep, now=now, monotonic=monotonic,
+                        max_requests=max_requests)
+        workers: list[Client] = []            # the parallel runner's clients, one per worker thread
+        log.info("backfill: leagues %s, seasons %s, match detail (%s) for those from %s on, budget %s requests a day%s, "
+                 "%s, into %s",
                  leagues, ", ".join(season_label(y) for y in years) if years else f"from {season_label(settings.first_season)}",
                  ", ".join(settings.detail_endpoints) or "none", season_label(settings.detail_first_season),
-                 f"{settings.max_requests_per_day:,}", f", at most {max_requests} this run" if max_requests else "", root)
+                 f"{settings.max_requests_per_day:,}", f", at most {max_requests} this run" if max_requests else "",
+                 f"{settings.max_workers} match-detail workers, at least {settings.min_interval_seconds:g}s between "
+                 f"requests" if settings.max_workers > 1 else f"at least {settings.min_interval_seconds:g}s between "
+                 f"requests", root)
         try:
             plan_seasons(client, state, settings, root, leagues, years, now, result)
             run_jobs(state, settings, (SEASON,), leagues, years, sleep, now,
@@ -131,13 +142,25 @@ def backfill(cfg: Config, league_ids: list[int] | None = None, season_years: lis
             if settings.detail_endpoints:
                 plan_matches(state, settings, root, leagues, years, now, result)
                 progress = Counter()
-                run_jobs(state, settings, tuple(settings.detail_endpoints), leagues, years, sleep, now,
-                         lambda job: run_match_job(client, state, settings, root, job, now, result, progress))
+                kinds = tuple(settings.detail_endpoints)
+                if settings.max_workers > 1:
+                    gate = Gate(settings, state, max_requests, client.requests_made, sleep, now, monotonic)
+                    new_client = lambda: Client(settings, token, state, transport=transport, sleep=sleep, now=now,
+                                                monotonic=monotonic, gate=gate)
+                    run_jobs_parallel(
+                        state, settings, kinds, leagues, years, sleep, now, gate, new_client, workers,
+                        fetch=lambda c, job: fetch_match_job(c, settings, root, job),
+                        record=lambda job, outcome: record_match_outcome(state, settings, job, outcome, now,
+                                                                         result, progress))
+                else:
+                    run_jobs(state, settings, kinds, leagues, years, sleep, now,
+                             lambda job: run_match_job(client, state, settings, root, job, now, result, progress))
         except StopRun as e:
             result.stopped = str(e)
             log.warning("stopped early: %s", e)
         finally:
-            result.requests_made, result.failed_requests = client.requests_made, client.failed_requests
+            result.requests_made = client.requests_made + sum(c.requests_made for c in workers)
+            result.failed_requests = client.failed_requests + sum(c.failed_requests for c in workers)
             result.requests_today = state.requests_today(now())
             state.close()
             d = result.detail
@@ -249,6 +272,66 @@ def run_jobs(state: State, settings: Settings, kinds: tuple[str, ...], leagues: 
         execute(job)
 
 
+def run_jobs_parallel(state: State, settings: Settings, kinds: tuple[str, ...], leagues: list[int],
+                      years: list[int], sleep: Callable[[float], None], now: Callable[[], datetime], gate: Gate,
+                      new_client: Callable[[], Client], clients: list[Client],
+                      fetch: Callable[[Client, Job], object], record: Callable[[Job, object], None]) -> None:
+    """run_jobs with up to settings.max_workers jobs in flight. Workers call fetch(client, job)
+    with their own client (created by new_client, appended to clients) and return its outcome;
+    this thread hands out due jobs, skipping those in flight, and calls record(job, outcome), so
+    only this thread changes jobs. When a worker raises (budget, quota, 401/403, a crash), no
+    more jobs are handed out, the jobs in flight finish and are recorded, then the first error is
+    raised. Ctrl-C closes the gate and waits for the requests in flight, without recording them:
+    those jobs are simply requested again next run."""
+    local, clients_lock = threading.local(), threading.Lock()
+
+    def work(job: Job) -> object:
+        c = getattr(local, "client", None)
+        if c is None:
+            c = local.client = new_client()
+            with clients_lock:
+                clients.append(c)
+        return fetch(c, job)
+
+    in_flight: dict[Future, Job] = {}
+    error: BaseException | None = None
+    pool = ThreadPoolExecutor(max_workers=settings.max_workers, thread_name_prefix="bsd-worker")
+    try:
+        while True:
+            while error is None and len(in_flight) < settings.max_workers:
+                job = state.next_due(kinds, now(), leagues, years, exclude=[j.job_id for j in in_flight.values()])
+                if job is None:
+                    break
+                in_flight[pool.submit(work, job)] = job
+            if not in_flight:
+                if error is not None:
+                    raise error
+                retry_at = state.next_retry_at(kinds, leagues, years)
+                wait_s = (retry_at - now()).total_seconds() if retry_at else None
+                if wait_s is not None and wait_s <= settings.max_wait_seconds:
+                    log.info("waiting %.0fs for a failed job to be due again", max(wait_s, 0))
+                    sleep(max(wait_s, 0) + 1)
+                    continue
+                return
+            finished, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+            for future in sorted(finished, key=lambda f: (-in_flight[f].season_year, in_flight[f].league_id,
+                                                          in_flight[f].job_id)):
+                job = in_flight.pop(future)
+                try:
+                    outcome = future.result()
+                except Exception as e:                 # the first error stops the run; later ones follow from it
+                    if error is None:
+                        error = e
+                        gate.close(str(e))
+                        if in_flight:
+                            log.warning("stopping: %s; waiting for %d request(s) in flight", e, len(in_flight))
+                    continue
+                record(job, outcome)
+    finally:
+        gate.close(str(error) if error else "the run is ending")
+        pool.shutdown(wait=True, cancel_futures=True)
+
+
 def run_season_job(client: Client, state: State, settings: Settings, root: Path, job: Job,
                    now: Callable[[], datetime], result: BackfillResult) -> None:
     label = f"league {job.league_id} {season_label(job.season_year)} (season {job.season_id})"
@@ -272,17 +355,29 @@ def run_season_job(client: Client, state: State, settings: Settings, root: Path,
 
 def run_match_job(client: Client, state: State, settings: Settings, root: Path, job: Job,
                   now: Callable[[], datetime], result: BackfillResult, progress: Counter) -> None:
-    d = result.detail
-    label = f"{job.kind} league {job.league_id} {season_label(job.season_year)} event {job.event_id}"
+    record_match_outcome(state, settings, job, fetch_match_job(client, settings, root, job), now, result, progress)
+
+
+def fetch_match_job(client: Client, settings: Settings, root: Path, job: Job) -> str | RequestFailed:
+    """Fetch, check and save one match-detail job: data/empty, or the RequestFailed. Changes no
+    job, so a parallel worker can run it."""
     client.job_id = job.job_id
     try:
-        outcome = fetch_detail(client, settings, root, job.kind, job.league_id, job.season_id, job.event_id)
+        return fetch_detail(client, settings, root, job.kind, job.league_id, job.season_id, job.event_id)
     except RequestFailed as e:
-        record_failure(state, settings, job, label, e.reason, now, d.failed, d.dead, dead=not e.retryable,
-                       prefix=f"{job.kind} ")
-        return
+        return e
     finally:
         client.job_id = None
+
+
+def record_match_outcome(state: State, settings: Settings, job: Job, outcome: str | RequestFailed,
+                         now: Callable[[], datetime], result: BackfillResult, progress: Counter) -> None:
+    d = result.detail
+    if isinstance(outcome, RequestFailed):
+        label = f"{job.kind} league {job.league_id} {season_label(job.season_year)} event {job.event_id}"
+        record_failure(state, settings, job, label, outcome.reason, now, d.failed, d.dead,
+                       dead=not outcome.retryable, prefix=f"{job.kind} ")
+        return
     state.mark_done(job, outcome, now())
     d.done[job.league_id, job.kind] += 1
     if outcome == EMPTY:
