@@ -113,6 +113,18 @@ con = duckdb.connect("data/gold/pl.duckdb", read_only=True)
 con.sql("select * from fact_final_standing where season_id = 2024 order by position").df()
 ```
 
+## Configuration: config file, environment or command line
+
+Where a setting lives depends on what it is:
+
+| Kind of setting | Where | Examples |
+|---|---|---|
+| Rules and scope: anything that changes the data produced | `config/pipeline.toml`, committed | points per result, tie-breakers, column maps, sources, `league_ids`, `first_season`, retry policy |
+| Secrets, and values tied to where the pipeline runs or which account it uses | Environment variables (or `.env` locally), with a default in config where there is one | `BSD_API_KEY`, `BSD_MAX_REQUESTS_PER_DAY` |
+| Choices for one run | Command-line flags | `--league`, `--season`, `--max-requests`, `--full-refresh` |
+
+Rules never come from the environment: the output must depend only on the input and what's in git. An environment override is added only when a second environment actually needs a different value; the config file names each variable (e.g. `[bsd].token_env`), so no variable name is hard-coded.
+
 ## Other leagues: BSD API ingest
 
 `python -m footy_data_pipeline ingest backfill` fetches, from the [BSD sports API](https://sports.bzzoiro.com), for the league ids in `[bsd]` of `config/pipeline.toml` (currently 1–7: Premier League, Liga Portugal, La Liga, Serie A, Bundesliga, Ligue 1, Champions League):
@@ -124,6 +136,8 @@ Design: [docs/design/bsd_bronze_backfill.md](docs/design/bsd_bronze_backfill.md)
 
 It needs a free API token in the environment variable `BSD_API_KEY`. Locally, put `BSD_API_KEY=...` in a `.env` file in the project root: the command loads it automatically, but a variable already set in the environment always takes precedence (use that on servers). Keep `.env` private.
 
+The daily request budget defaults to `max_requests_per_day` in `[bsd]` (7,500, the free tier). It depends on the API plan, not on the pipeline's rules, so a deployment can override it with the environment variable `BSD_MAX_REQUESTS_PER_DAY` (in the environment or in `.env`); a value that isn't a positive whole number stops the run.
+
 ```bash
 env/bin/python -m footy_data_pipeline ingest backfill                       # plan and fetch, within today's budget
 env/bin/python -m footy_data_pipeline ingest backfill --league 1 --season 2024   # a trial: one league, one season
@@ -134,11 +148,21 @@ env/bin/python -m footy_data_pipeline ingest retry-dead                     # ma
 
 - Work is split into jobs (one per season's match list, then one per match and kind of detail), kept in `data/bronze/bsd/state.sqlite` with every request made. A run can stop at any point (budget, Ctrl-C, crash) and the next one carries on; only one runs at a time.
 - Order: match lists before match detail; within each, newest season first, then lowest league id. When a job was planned doesn't matter, so to finish one league or season first, run with `--league` / `--season`.
-- Raw responses are stored unchanged in `data/bronze/bsd/` (league records, season lists, match pages). If the state file is lost, the next run rebuilds it from those files without re-downloading them.
+- Raw responses are stored unchanged in `data/bronze/bsd/` (league records, season lists, match pages). If the state file is lost, the next run rebuilds the job list from those files without re-downloading them, but the request history (when and from which URL each file was fetched) exists only in the state file.
 - A season is saved only if its pages agree with each other and every match status is known (`[bsd.statuses]`). A failed season is retried later (after 1, 10, 60, 360 minutes); after 5 failures, or a failure that retrying can't fix (e.g. an unknown status), it is "dead": listed by `status` and in the run's summary, which exits with an error so a scheduled run gets noticed.
 - The match list returns each match in full, 200 per page, so a season costs about two requests. The free allowance is 7,500 requests a day; the run stops when the API answers 429 (quota used up, including requests made outside this pipeline), or at the same 7,500 by its own count (per UTC day across runs), and continues on the next run.
 - Progress is shown on screen as it runs, and every run writes a full log, including each request, to `logs/ingest_<UTC time>.log` (`--verbose` shows the requests on screen too).
 - The data licence allows storing and analysing the data and publishing results derived from it, but not redistributing the raw data, so keep `data/bronze/bsd/` private.
+- `data/bronze/bsd/` is git-ignored and the only copy: if the API goes away it can't be downloaded again. Back it up, including `state.sqlite`, to private storage.
+
+The state file can be queried directly (read-only, so it can't change anything or get in the way of a running backfill):
+
+```bash
+sqlite3 -readonly -header -column data/bronze/bsd/state.sqlite \
+  "SELECT kind, status, COUNT(*) AS n FROM jobs GROUP BY kind, status ORDER BY kind, status;"
+```
+
+`jobs` has one row per season list or match-detail fetch (status, attempts, last error, a JSON summary of what was saved); `requests` has every API call (UTC time, URL without the token, HTTP status, duration, bytes).
 
 These matches are not yet in silver or gold.
 

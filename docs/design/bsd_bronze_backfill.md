@@ -55,7 +55,8 @@ Estimates assume ~380 matches a season. Leagues with fewer teams cost less.
 league_ids = [1, 2, 3, 4, 5, 6, 7]
 first_season = 1992             # start year of the earliest season for match lists
 detail_first_season = 2015      # part 2: start year of the earliest season for match detail (see 12.1)
-max_requests_per_day = 7500     # = the free tier; the API's 429 is the real stop
+max_requests_per_day = 7500     # default = the free tier; the API's 429 is the real stop
+max_requests_per_day_env = "BSD_MAX_REQUESTS_PER_DAY"   # env var that overrides it (depends on the API plan)
 max_retries = 3                 # planner requests: in-run retries (section 5)
 retry_backoff_seconds = 2       #   with backoff 2, 4, 8 s
 max_attempts = 5                # jobs: failures before a job is dead

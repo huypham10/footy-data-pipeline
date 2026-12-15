@@ -44,6 +44,7 @@ FULL_RUN = 2 + 2 + 3 + 2 + 2
 @pytest.fixture
 def cfg(tmp_path, monkeypatch):
     monkeypatch.setenv("BSD_API_KEY", TOKEN)
+    monkeypatch.delenv("BSD_MAX_REQUESTS_PER_DAY", raising=False)    # tests set the budget in config
     raw = copy.deepcopy(load_config(CONFIG).raw)
     raw["bsd"].update(league_ids=[1, 2], page_size=200, min_interval_seconds=0, retry_backoff_seconds=0,
                       first_season=1992, detail_first_season=3000)    # stage 1 only; stage 2 tests set it
@@ -424,6 +425,28 @@ def test_season_label_uses_the_real_start_year(start, label):
 def test_settings_reject_a_status_both_played_and_void(cfg):
     cfg.raw["bsd"]["statuses"] = {"played": ["finished"], "void": ["finished"]}
     with pytest.raises(PipelineError, match="both played and void"):
+        bsd.Settings.from_config(cfg)
+
+
+def test_the_daily_budget_comes_from_config_unless_the_environment_overrides_it(cfg, clock, monkeypatch):
+    assert bsd.Settings.from_config(cfg).max_requests_per_day == cfg.raw["bsd"]["max_requests_per_day"]
+    monkeypatch.setenv("BSD_MAX_REQUESTS_PER_DAY", " 6 ")
+    assert bsd.Settings.from_config(cfg).max_requests_per_day == 6
+    r = run(cfg, FakeApi(*league_data()), clock)
+    assert r.stopped and "(6 of 6" in r.stopped and r.requests_made == 6
+
+
+@pytest.mark.parametrize("value", ["lots", "0", "-5", "7.5"])
+def test_a_bad_daily_budget_in_the_environment_stops_with_a_clear_message(cfg, monkeypatch, value):
+    monkeypatch.setenv("BSD_MAX_REQUESTS_PER_DAY", value)
+    with pytest.raises(PipelineError, match=f"environment variable BSD_MAX_REQUESTS_PER_DAY must be a positive "
+                                            f"whole number, got '{value}'"):
+        bsd.Settings.from_config(cfg)
+
+
+def test_a_bad_daily_budget_in_config_stops_with_a_clear_message(cfg):
+    cfg.raw["bsd"]["max_requests_per_day"] = 0
+    with pytest.raises(PipelineError, match=r"\[bsd\].max_requests_per_day must be a positive whole number"):
         bsd.Settings.from_config(cfg)
 
 

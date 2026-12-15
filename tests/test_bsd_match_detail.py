@@ -41,6 +41,7 @@ FULL_RUN = STAGE1 + len(PLAYED) * len(KINDS)
 @pytest.fixture
 def cfg(tmp_path, monkeypatch):
     monkeypatch.setenv("BSD_API_KEY", TOKEN)
+    monkeypatch.delenv("BSD_MAX_REQUESTS_PER_DAY", raising=False)    # tests set the budget in config
     raw = copy.deepcopy(load_config(CONFIG).raw)
     raw["bsd"].update(league_ids=[1, 2], page_size=200, min_interval_seconds=0, retry_backoff_seconds=0,
                       first_season=1992, detail_first_season=2015)

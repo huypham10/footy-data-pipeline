@@ -129,8 +129,11 @@ league_ids = [1, 2, 3, 4, 5, 6, 7]
 first_season = 1992                # start year of the earliest season to fetch
 # last_season = 2025               # optional; default: the latest finished season
 page_size = 200                    # API maximum
-max_requests_per_day = 7500        # = the free tier; counts only this pipeline's requests (per UTC day, across runs).
-                                   # The real stop is the API's 429, which also counts requests made elsewhere.
+max_requests_per_day = 7500        # default budget = the free tier; counts only this pipeline's requests (per UTC
+                                   # day, across runs). The real stop is the API's 429, which also counts requests
+                                   # made elsewhere.
+max_requests_per_day_env = "BSD_MAX_REQUESTS_PER_DAY"   # environment variable that overrides it (depends on the
+                                   # deployment's API plan, so it is not a pipeline rule)
 min_interval_seconds = 0.5         # pause between requests
 timeout_seconds = 60
 max_retries = 3                    # planner requests (league record, season list): in-run retries

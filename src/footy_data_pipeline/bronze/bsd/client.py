@@ -95,7 +95,7 @@ class Settings:
     league_detail_first_season: dict[int, int]
     detail_endpoints: dict[str, str]         # job kind -> path template with {event_id}
     page_size: int
-    max_requests_per_day: int
+    max_requests_per_day: int                # from the environment variable max_requests_per_day_env, else config
     min_interval_seconds: float
     timeout_seconds: float
     max_retries: int                         # planner requests: in-run retries
@@ -124,6 +124,9 @@ class Settings:
             problems.append(f"[bsd.detail_endpoints]: unknown job kinds {unknown}; known: {list(DETAIL_KINDS)}")
         problems += [f"[bsd.detail_endpoints].{k}: the path needs an {{event_id}} placeholder"
                      for k, path in endpoints.items() if "{event_id}" not in path]
+        max_requests_per_day, problem = read_budget(b)
+        if problem:
+            problems.append(problem)
         PipelineError.raise_if(problems, "config problems:")
         return cls(
             base_url=b["base_url"].rstrip("/"),
@@ -137,7 +140,7 @@ class Settings:
                                         if "detail_first_season" in v},
             detail_endpoints={k: endpoints[k] for k in DETAIL_KINDS if k in endpoints},
             page_size=int(b["page_size"]),
-            max_requests_per_day=int(b["max_requests_per_day"]),
+            max_requests_per_day=max_requests_per_day,
             min_interval_seconds=float(b["min_interval_seconds"]),
             timeout_seconds=float(b["timeout_seconds"]),
             max_retries=int(b["max_retries"]),
@@ -154,6 +157,20 @@ class Settings:
 
     def detail_first_season_for(self, league_id: int) -> int:
         return self.league_detail_first_season.get(league_id, self.detail_first_season)
+
+
+def read_budget(b: dict) -> tuple[int, str | None]:
+    """(requests per UTC day, problem): the environment variable named by max_requests_per_day_env
+    when it is set, else max_requests_per_day from config. Must be a positive whole number."""
+    env = b["max_requests_per_day_env"]
+    value, source = os.environ.get(env, "").strip(), f"environment variable {env}"
+    if not value:
+        value, source = str(b["max_requests_per_day"]), "[bsd].max_requests_per_day"
+    try:
+        n = int(value)
+    except ValueError:
+        n = 0
+    return (n, None) if n > 0 else (0, f"{source} must be a positive whole number, got {value!r}")
 
 
 def read_token(settings: Settings) -> str:
