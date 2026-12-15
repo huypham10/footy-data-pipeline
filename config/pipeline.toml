@@ -1,0 +1,162 @@
+# Pipeline configuration.
+# Paths are relative to the project root (the folder that contains config/).
+
+[paths]
+bronze = "data/bronze"
+silver = "data/silver"
+gold_db = "data/gold/pl.duckdb"
+team_aliases = "config/team_aliases.csv"
+bsd_bronze = "data/bronze/bsd"   # raw API responses (python -m footy_data_pipeline ingest); keep private
+logs = "logs"                    # one log file per ingest run
+
+# ---------------------------------------------------------------------------
+# Source formats: map the pipeline's standard fields to the columns of a file layout.
+#   Required: round, date, home, away, and either `score` (one column, e.g. "1–0")
+#   or both `home_goals` and `away_goals`.
+#   Optional: season, time, result (+ result_codes), attendance, venue, referee, notes.
+#   No `season` column => each file must hold exactly one season; the season ends in the
+#   calendar year after its first match.
+#   A row with no score (or no goals) is a fixture not played yet: allowed only in the latest
+#   season, which may be in progress.
+#   filename_season: optional regex with a named group `end_yy` (last two digits of the
+#   season's end year), used as a cross-check on the derived season.
+# ---------------------------------------------------------------------------
+
+[formats.historical]
+season = "Season_End_Year"
+round = "Wk"
+date = "Date"
+home = "Home"
+away = "Away"
+home_goals = "HomeGoals"
+away_goals = "AwayGoals"
+result = "FTR"
+result_codes = { home_win = "H", draw = "D", away_win = "A" }
+
+[formats.schedule]
+round = "Wk"
+date = "Date"
+time = "Time"
+home = "Home"
+away = "Away"
+score = "Score"
+attendance = "Attendance"
+venue = "Venue"
+referee = "Referee"
+notes = "Notes"
+filename_season = '^pl_\d{2}(?P<end_yy>\d{2})\.csv$'
+
+# ---------------------------------------------------------------------------
+# Sources, in any order. Every file in bronze that holds match data must be listed.
+# ---------------------------------------------------------------------------
+
+[[sources]]
+id = "pl_1993_2023"
+file = "premier-league-matches.csv"
+format = "historical"
+
+[[sources]]
+id = "pl_2024"
+file = "pl_2324.csv"
+format = "schedule"
+
+[[sources]]
+id = "pl_2025"
+file = "pl_2425.csv"
+format = "schedule"
+
+[[sources]]
+id = "pl_2026"
+file = "pl_2526.csv"
+format = "schedule"
+
+[[sources]]
+id = "pl_2027"
+file = "pl_2627.csv"
+format = "schedule"
+
+# ---------------------------------------------------------------------------
+# Point deductions
+# ---------------------------------------------------------------------------
+
+[deductions]
+id = "point_deduction"
+file = "point_deduction.csv"
+team = "team"
+points = "points_deducted"
+date = "effective_date"        # YYYY-MM or YYYY-MM-DD
+default_day = 15               # used when only a month is given
+
+# ---------------------------------------------------------------------------
+# Standings rules (used from stage 2)
+# ---------------------------------------------------------------------------
+
+[rules]
+points_win = 3
+points_draw = 1
+points_loss = 0
+tiebreakers = ["points", "goal_difference", "goals_for", "h2h_points", "h2h_away_goals"]
+relegation_places_fallback = 3   # only for the latest season, when next season is unknown
+
+# ---------------------------------------------------------------------------
+# Team identity resolution
+# ---------------------------------------------------------------------------
+
+[teams]
+# Tokens treated as the same word after lowercasing and removing punctuation.
+token_synonyms = { utd = "united" }
+# Words that do not distinguish one club from another. Two names that differ only in
+# these words (and never appear in the same season) are the same club.
+generic_tokens = ["united", "city", "town", "county", "athletic", "ath", "rovers",
+                  "wanderers", "albion", "hotspur", "fc", "afc"]
+# A token counts as an abbreviation of another if it shares the first letter, its letters
+# appear in order in the other token, and it is at least this long.
+min_abbreviation_length = 3
+# Which raw name to show for a team: longest | most_recent | earliest
+display_name = "longest"
+
+# ---------------------------------------------------------------------------
+# Ingest from the BSD API (sports.bzzoiro.com): python -m footy_data_pipeline ingest
+# The events list returns each event in full, 200 per page, so a season costs ~2 requests.
+# ---------------------------------------------------------------------------
+
+[bsd]
+# Backfill of finished seasons from the BSD API (python -m footy_data_pipeline ingest backfill).
+# Design: docs/design/bsd_bronze_backfill.md
+base_url = "https://sports.bzzoiro.com"
+token_env = "BSD_API_KEY"          # name of the environment variable holding the token
+league_ids = [1, 2, 3, 4, 5, 6, 7]
+first_season = 1992                # start year of the earliest season to fetch
+# last_season = 2025               # optional; default: the latest finished season
+page_size = 200                    # API maximum
+max_requests_per_day = 7500        # = the free tier; counts only this pipeline's requests (per UTC day, across runs).
+                                   # The real stop is the API's 429, which also counts requests made elsewhere.
+min_interval_seconds = 0.5         # pause between requests
+timeout_seconds = 60
+max_retries = 3                    # planner requests (league record, season list): in-run retries
+retry_backoff_seconds = 2          #   with exponential backoff: 2, 4, 8 s
+max_attempts = 5                   # jobs: failures before a job is dead
+retry_delay_minutes = [1, 10, 60, 360]   # jobs: wait before attempt 2, 3, 4, 5
+max_wait_seconds = 300             # longest wait within a run: a 429's Retry-After, or a failed job's next attempt
+
+# Match detail: one request per played match and kind, for seasons from detail_first_season on.
+# 2015 is provisional (open question 12.1 in the design doc): set it after the sample requests.
+detail_first_season = 2015
+
+[bsd.detail_endpoints]
+# Job kind -> path. Remove a line to stop fetching that kind; known kinds: stats, player_stats, incidents.
+stats = "/api/v2/events/{event_id}/stats/"
+player_stats = "/api/v2/events/{event_id}/player-stats/"
+incidents = "/api/v2/events/{event_id}/incidents/"
+
+# Optional per-league overrides, e.g.
+# [bsd.leagues.1]
+# last_season = 2025
+# detail_first_season = 2021
+
+[bsd.statuses]
+# Every status a match in a finished season may have. Anything else fails that season's job,
+# loudly, rather than being guessed. The data spells it "canceled" although the API's schema
+# documents "cancelled": both are listed. Void matches are kept but get no match detail.
+played = ["finished", "aet", "penalties"]
+void = ["canceled", "cancelled", "postponed", "abandoned", "unresolved"]

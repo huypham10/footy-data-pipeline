@@ -1,0 +1,16 @@
+/data
+.env
+/env
+/logs
+
+# Python build and test leftovers
+__pycache__/
+*.egg-info/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# Personal Claude Code settings
+.claude/settings.local.json
+
+# macOS
+.DS_Store

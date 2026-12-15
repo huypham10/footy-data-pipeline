@@ -1,0 +1,55 @@
+team_id,canonical_name,raw_name,normalized_name,match_method,matched_to,first_season,last_season,n_matches
+1,Arsenal,Arsenal,arsenal,seed,,1993,2027,1317
+2,Aston Villa,Aston Villa,aston villa,seed,,1993,2027,1203
+3,Blackburn,Blackburn,blackburn,seed,,1993,2012,696
+4,Chelsea,Chelsea,chelsea,seed,,1993,2027,1317
+5,Coventry City,Coventry City,coventry city,seed,,1993,2027,367
+6,Crystal Palace,Crystal Palace,crystal palace,seed,,1993,2027,667
+7,Everton,Everton,everton,seed,,1993,2027,1317
+8,Ipswich Town,Ipswich Town,ipswich town,seed,,1993,2027,253
+9,Leeds United,Leeds United,leeds united,seed,,1993,2027,633
+10,Manchester Utd,Manchester Utd,manchester united,seed,,1993,2027,1317
+11,Middlesbrough,Middlesbrough,middlesbrough,seed,,1993,2017,574
+12,Norwich City,Norwich City,norwich city,seed,,1993,2022,392
+13,Oldham Athletic,Oldham Athletic,oldham athletic,seed,,1993,1994,84
+14,Sheffield United,Sheffield Utd,sheffield united,seed,,1993,2021,198
+14,Sheffield United,Sheffield United,sheffield united,normalized,Sheffield Utd,2024,2024,38
+15,Sheffield Weds,Sheffield Weds,sheffield weds,seed,,1993,2000,316
+16,Southampton,Southampton,southampton,seed,,1993,2025,962
+17,Tottenham,Tottenham,tottenham,seed,,1993,2027,1317
+18,Wimbledon,Wimbledon,wimbledon,seed,,1993,2000,316
+19,Liverpool,Liverpool,liverpool,seed,,1993,2027,1317
+20,Nott'ham Forest,Nott'ham Forest,nottham forest,seed,,1993,2023,236
+20,Nott'ham Forest,Nottingham,nottingham,abbreviation,Nott'ham Forest,2024,2027,127
+21,Manchester City,Manchester City,manchester city,seed,,1993,2027,1127
+22,QPR,QPR,qpr,seed,,1993,2015,278
+23,Newcastle Utd,Newcastle Utd,newcastle united,seed,,1994,2023,1072
+23,Newcastle Utd,Newcastle,newcastle,generic_words,Newcastle Utd,2024,2027,127
+24,Swindon Town,Swindon Town,swindon town,seed,,1994,1994,42
+25,West Ham,West Ham,west ham,seed,,1994,2026,1148
+26,Leicester City,Leicester City,leicester city,seed,,1995,2025,688
+27,Bolton,Bolton,bolton,seed,,1996,2012,494
+28,Derby County,Derby County,derby county,seed,,1997,2008,266
+29,Sunderland,Sunderland,sunderland,seed,,1997,2027,659
+30,Barnsley,Barnsley,barnsley,seed,,1998,1998,38
+31,Charlton Ath,Charlton Ath,charlton ath,seed,,1999,2007,304
+32,Bradford City,Bradford City,bradford city,seed,,2000,2001,76
+33,Watford,Watford,watford,seed,,2000,2022,304
+34,Fulham,Fulham,fulham,seed,,2002,2027,735
+35,West Brom,West Brom,west brom,seed,,2003,2021,494
+36,Birmingham City,Birmingham City,birmingham city,seed,,2003,2011,266
+37,Portsmouth,Portsmouth,portsmouth,seed,,2004,2010,266
+38,Wolves,Wolves,wolves,seed,,2004,2026,456
+39,Wigan Athletic,Wigan Athletic,wigan athletic,seed,,2006,2013,304
+40,Reading,Reading,reading,seed,,2007,2013,114
+41,Hull City,Hull City,hull city,seed,,2009,2027,203
+42,Stoke City,Stoke City,stoke city,seed,,2009,2018,380
+43,Burnley,Burnley,burnley,seed,,2010,2026,380
+44,Blackpool,Blackpool,blackpool,seed,,2011,2011,38
+45,Swansea City,Swansea City,swansea city,seed,,2012,2018,266
+46,Cardiff City,Cardiff City,cardiff city,seed,,2014,2019,76
+47,Bournemouth,Bournemouth,bournemouth,seed,,2016,2027,355
+48,Brighton,Brighton,brighton,seed,,2018,2027,355
+49,Huddersfield,Huddersfield,huddersfield,seed,,2018,2019,76
+50,Brentford,Brentford,brentford,seed,,2022,2027,203
+51,Luton Town,Luton Town,luton town,seed,,2024,2024,38
