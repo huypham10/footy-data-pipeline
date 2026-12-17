@@ -251,10 +251,20 @@ class State:
             return self.con.execute(sql, args).rowcount
 
     @_locked
-    def jobs(self, kind: str | None = None, league_id: int | None = None) -> list[Job]:
+    def reset_to_pending(self, jobs: list[Job]) -> None:
+        """Make done jobs pending again, as if never fetched (their files are gone)."""
+        with self.con:
+            self.con.executemany(
+                "UPDATE jobs SET status = ?, attempts = 0, retry_at = NULL, last_error = NULL, done_at = NULL, "
+                "result = NULL WHERE job_id = ?", [(PENDING, job.job_id) for job in jobs])
+
+    @_locked
+    def jobs(self, kind: str | None = None, league_id: int | None = None, status: str | None = None) -> list[Job]:
         sql, args = "SELECT * FROM jobs WHERE 1 = 1", []
         if kind:
             sql, args = sql + " AND kind = ?", args + [kind]
+        if status:
+            sql, args = sql + " AND status = ?", args + [status]
         if league_id is not None:
             sql, args = sql + " AND league_id = ?", args + [league_id]
         return [Job(**dict(r)) for r in self.con.execute(sql + " ORDER BY league_id, season_year, job_id", args)]

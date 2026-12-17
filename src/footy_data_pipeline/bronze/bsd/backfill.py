@@ -4,6 +4,8 @@ Design: docs/design/bsd_bronze_backfill.md.
 
 A run:
   take the lock
+  check that every done job's files still exist (existence only, not contents); a job whose
+                files are gone is pending again, with a warning
   plan stage 1: per league, fetch the league record (once) and the season list (every run);
                 add a season job per finished season in range
   run due season jobs, newest season first
@@ -48,12 +50,12 @@ from pathlib import Path
 from typing import Callable
 
 from ...config import Config
-from ...errors import PipelineError
+from ...errors import PipelineError, examples
 from .client import (DETAIL_KINDS, Client, Gate, RequestFailed, Settings, StopRun, Transport, read_token,
                      urllib_transport, utc_now)
-from .matches import DATA, EMPTY, check_saved_detail, fetch_detail
-from .seasons import (check_saved_season, fetch_season, saved_events, season_label, select_seasons,
-                      start_year)
+from .matches import DATA, EMPTY, check_saved_detail, detail_path, fetch_detail
+from .seasons import (PAGE_FILE, check_saved_season, fetch_season, saved_events, season_dir, season_label,
+                      select_seasons, start_year)
 from .state import DEAD, DONE, FAILED, PENDING, Job, State, run_lock
 
 log = logging.getLogger("footy_data_pipeline.bronze.bsd")
@@ -99,6 +101,7 @@ class BackfillResult:
     dead: list[str] = field(default_factory=list)                # "key: error", needs a look
     detail: DetailOutcome = field(default_factory=DetailOutcome)
     problems: list[str] = field(default_factory=list)            # planner problems (e.g. league skipped)
+    missing: list[str] = field(default_factory=list)             # "kind key": done, but files gone: pending again
     stopped: str | None = None                                   # why the run stopped early
     requests_made: int = 0
     failed_requests: int = 0
@@ -136,6 +139,7 @@ def backfill(cfg: Config, league_ids: list[int] | None = None, season_years: lis
                  f"requests" if settings.max_workers > 1 else f"at least {settings.min_interval_seconds:g}s between "
                  f"requests", root)
         try:
+            check_done_files(state, root, result)
             plan_seasons(client, state, settings, root, leagues, years, now, result)
             run_jobs(state, settings, (SEASON,), leagues, years, sleep, now,
                      lambda job: run_season_job(client, state, settings, root, job, now, result))
@@ -170,6 +174,33 @@ def backfill(cfg: Config, league_ids: list[int] | None = None, season_years: lis
                      len(result.failed) + len(d.failed), len(result.dead) + len(d.dead),
                      result.requests_made, result.failed_requests, result.requests_today)
     return result
+
+
+# --- files of done jobs -----------------------------------------------------------------
+
+def files_present(root: Path, job: Job) -> bool:
+    """Whether a done job's files are on disk. Existence only: nothing is read or checked."""
+    if job.kind == SEASON:
+        folder = season_dir(root, job.league_id, job.season_id)
+        n_pages = json.loads(job.result)["pages"] if job.result else 0
+        return all((folder / PAGE_FILE.format(i)).is_file() for i in range(1, n_pages + 1))
+    return detail_path(root, job.kind, job.league_id, job.season_id, job.event_id).is_file()
+
+
+def check_done_files(state: State, root: Path, result: BackfillResult) -> None:
+    """A done job is otherwise never checked against disk again, so files deleted or lost after
+    it was done (a folder removed, files and state.sqlite restored from different times) would
+    stay missing while `ingest status` reports them saved. Every done job is checked, whatever
+    --league / --season say: those outside the filters are fetched on a later run."""
+    missing = [job for job in state.jobs(status=DONE) if not files_present(root, job)]
+    if not missing:
+        return
+    state.reset_to_pending(missing)
+    result.missing = [f"{job.kind} {job.key}" for job in missing]
+    for key in result.missing:
+        log.debug("done but its files are gone, pending again: %s", key)
+    log.warning("%d done job(s) had files missing from disk and are pending again (fetched again when due): %s",
+                len(missing), examples(result.missing))
 
 
 # --- planner ---------------------------------------------------------------------------

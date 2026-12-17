@@ -12,7 +12,7 @@ from dotenv import load_dotenv
 from . import gold, silver
 from .bronze import bsd
 from .config import load_config
-from .errors import PipelineError
+from .errors import PipelineError, examples
 
 
 ENV_FILE = ".env"
@@ -170,6 +170,9 @@ def run_ingest_backfill(cfg, args) -> int:
     if r.stopped:
         print(f"\nstopped early: {r.stopped}")
     problems = r.problems + [f"dead: {d}" for d in r.dead]
+    if r.missing:
+        problems.append(f"{len(r.missing):,} done job(s) had files missing from disk and were made pending again "
+                        f"(fetched again when due; the log lists each one): {examples(r.missing)}")
     if r.detail.dead:
         problems += [f"dead: {d}" for d in r.detail.dead[:MAX_LISTED]]
         if len(r.detail.dead) > MAX_LISTED:

@@ -122,6 +122,19 @@ the job's checks, it marks the job done without a request. Two consequences:
   full download again.
 - The 35 Premier League seasons already downloaded are picked up as they are.
 
+**Files of done jobs** (added 2026-12-17). The reverse case: a job is done but its files are
+gone (a folder deleted or moved, or files and `state.sqlite` restored from different times).
+Without a check, the job would stay done, `ingest status` would report its files saved and
+nothing would fetch them. So every run, before planning, checks that each done job's files
+exist (`backfill.check_done_files`): a season job's `page_0001` to `page_<pages>` files (the
+page count is in its result), a match job's `<kind>/<league>/<season>/<event_id>.json`. A job
+whose files are gone is made pending again as if never fetched, with a warning, and the CLI
+lists it among the things that need a look (exit code 1). Existence only: files aren't read,
+so a damaged file isn't caught (files are moved into place only after their checks pass, so
+that takes something outside the pipeline). It covers every done job, whatever `--league` /
+`--season` say; jobs outside the filters are fetched by a later run. About a second for 60k
+jobs.
+
 **Stage 2 (match detail)**
 1. For each season whose season job is done and whose start year is at least
    `detail_first_season`:
@@ -320,6 +333,9 @@ incidents/<league>/<season>/<event_id>.json
   - a run killed while holding the lock doesn't block the next run;
   - a job whose file already exists and passes its checks is marked done without a request,
     so deleting `state.sqlite` costs no requests;
+  - a done job whose file is deleted (data or empty), a deleted season folder, or one missing
+    page is made pending and fetched again, leaving everything else alone; outside `--league` /
+    `--season` it stays pending until a run covers it;
   - a failing season list skips only that league; a 404 on it stops the run;
   - a match response with the wrong `event_id` fails the job;
   - an unknown status, or a match not started in a finished season, fails the season job;

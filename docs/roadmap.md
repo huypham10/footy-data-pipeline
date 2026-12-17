@@ -1,7 +1,64 @@
 # Roadmap: multi-league data from the BSD API
 
 Adds match data for 7 leagues (BSD league ids 1–7) from the BSD API (sports.bzzoiro.com),
-alongside the Premier League pipeline. Ingestion design: [design/bsd_bronze_backfill.md](design/bsd_bronze_backfill.md).
+which will replace the Premier League CSVs as the pipeline's single source. Ingestion design:
+[design/bsd_bronze_backfill.md](design/bsd_bronze_backfill.md). Silver design (draft):
+[design/silver_data_model.md](design/silver_data_model.md).
+
+## Where we are (2026-12-17)
+
+| Step | State |
+|---|---|
+| 1. Bronze: backfill | **Built and run.** Match lists for all 7 leagues (2026-12-14); match detail from 2015/16 for leagues 1 and 3–6 only (every 2026-12-15 run was limited with `--league`; the last, parallel on the paid plan, made 43,066 requests), every planned job done. Liga Portugal (2) and Champions League (7) have no match detail yet. Not yet marked done: its review of seasons, gaps and dead jobs per league is still to do |
+| Near term: back up bronze | **Started.** Quick file check at the start of each run built (2026-12-17); backups not set up |
+| 2. Bronze: current-season update | **Not built.** Proposals not agreed. Needed before the CSVs can be retired |
+| 3. Silver and gold | **Designing.** Agreed: BSD replaces the CSVs; two silver sub-levels with dbt; config split. Draft: the entity model, with 9 open questions (player names among them) |
+| 4. Publish to a remote database | **Proposal.** Target not chosen |
+
+**Next, in order:**
+1. Back up bronze (the quick file check is built).
+2. Settle step 3's open design points (agree the entity model; run the player-name checks; how
+   staging tells an empty response), then build silver staging for finished seasons, with the
+   Premier League reconciled against today's gold.
+3. The current-season update (step 2), then retire the CSVs and move `footy-analysis` over.
+
+## Why: from a standings pipeline to a football data pipeline
+
+**Where it started.** The pipeline was built for one analysis: survival of relegation given
+points accrued per match played, in the Premier League. That needs match results and point
+deductions only, so its sources are CSVs: one file of results for 1992/93–2022/23, one file per
+season since, and `point_deduction.csv`. The result is verified: gold reproduces the official
+tables, relegations and deductions (the reconciliation checks in `gold.check_gold` and the spot
+checks in `tests/test_real_data.py`).
+
+**What the CSVs can't give:**
+- one league only;
+- results only: no shots, xG, team or player stats, lineups or incidents (goals, cards,
+  substitutions);
+- no stable ids: teams are names that vary between files, so gold has to decide which names are
+  the same club, and players aren't there at all;
+- each new season is a file added by hand, with its own layout to map in config.
+
+**What BSD adds:** 7 leagues; match detail (team stats, shots with xG, player stats, incidents)
+from 2015/16; stable ids for leagues, seasons, teams, matches and players; an API that can keep
+the season in progress up to date (step 2).
+
+**Why replace the CSVs rather than add BSD alongside them** (decided 2026-12-15): keeping both
+would mean two sources for the same Premier League matches, reconciled on every run, and two
+silver models. One source gives one model for every league, from results down to shots.
+
+**What carries over from the CSV pipeline:**
+- the verified gold, as the reference BSD must reproduce before `footy-analysis` relies on it
+  (step 3's reconciliation);
+- `point_deduction.csv`, since BSD has no point deductions;
+- the rules and checks: points, tie-breakers and `standings.rank`, the league checks (each pair
+  plays home and away once, 2 × (n − 1) games), the gold reconciliation checks, and the
+  principles in `CLAUDE.md`;
+- stable `team_id`s in gold, by mapping BSD team ids to the existing ones.
+
+**What changes for `footy-analysis`:** nothing until the switch. After it, gold holds every
+league, more seasons' detail and new tables, and the database name `pl.duckdb` no longer fits
+(open question in the silver design).
 
 ## 1. Bronze: backfill
 
@@ -59,6 +116,15 @@ data already is.
 **Done when:** a design is agreed, then built and tested, with BSD Premier League results
 reconciled against the existing CSVs.
 
+**Decided 2026-12-15:** BSD replaces the CSVs as the single source, including for the Premier
+League (needs step 2 for the season in progress, and a reconciliation showing BSD reproduces
+today's gold). Draft data model: [design/silver_data_model.md](design/silver_data_model.md).
+
+**Agreed 2026-12-16:** silver in two sub-levels (staging = a cleaned parse per BSD response
+type; entities = the conformed model), built with dbt (`dbt-duckdb`) through a build-then-swap
+wrapper; the star schema stays in gold; rule values stay in `pipeline.toml`, passed to dbt by
+the wrapper. Details in sections 1–3 of the design note.
+
 **Includes:**
 - **Reconciliation:** per-season counts and scores against the CSVs, the canceled and
   postponed entries, and 2005/06 showing 381 played matches.
@@ -66,7 +132,9 @@ reconciled against the existing CSVs.
   - missing player-stat counters come back as 0, not null;
   - some xG is BSD's own estimate (`xg_estimated`);
   - head-to-head and coach profiles describe today, not match day, so they're dropped or
-    flagged.
+    flagged;
+  - the per-match coach fields describe today too (checked 2026-12-15: a May 2025 Brentford
+    match lists the coach appointed that summer), so match-day managers need another source.
 - **Lineups:**
   - starters are the players who played, minus those who came on (check: 11 per team);
   - own goals count toward no player's goals;
@@ -85,6 +153,24 @@ reconciled against the existing CSVs.
   its membership-based relegation replaces the rule-based fallback. So rebuild every gold table
   for the current season, plus the previous one when its membership changes.
 - **A test that the current-season path equals a full rebuild.**
+- **Player names** (discussed 2026-12-16/17; depends on the checks below):
+  - **backfill:** page through `/api/v2/players/` once (200 per page: about 1,000 requests for
+    about 200k players); silver keeps name, date of birth and nationality with an `as_of` date,
+    never today's team or position as history;
+  - **updates:** when a match-detail outcome is recorded, bronze reads the player ids in the file
+    and adds a `player` job per id. `state.sqlite`'s `UNIQUE (kind, key)` ignores known ids, so
+    only new players are fetched (`/players/{id}/`, tens of requests a week). Bronze reads ids the
+    way it already reads event ids from match lists: link-following, not parsing for silver;
+  - **silver:** a dbt test lists any `player_id` with no player row; a warning, not a stop (the
+    row is kept with a null name, the job keeps retrying);
+  - **checks first (about 3 requests, plus an offline count):** the list's fields, total count and
+    whether it takes a stable sort; whether retired players (from 2015/16) are in it; whether
+    team-season player stats rows carry names; how many names are already in bronze (incidents'
+    `player.name`, stats' `average_positions`). If retired players aren't listed, the fallback is
+    per-id fetches for the ids in our data (tens of thousands of requests);
+  - **later, optional:** team-season player stats (`/teams/{id}/player-stats/?season_id=`, about
+    1,250 requests), to reconcile summed appearances against BSD's season totals.
+  - Referees and venues follow the same pattern, from the ids on match records.
 
 ## 4. Publish silver and gold to a remote database
 
@@ -122,6 +208,25 @@ Back it up, including `state.sqlite` (the only record of fetch times and URLs), 
 such as an encrypted drive or a private bucket, never a public repo (the licence forbids
 redistributing raw data). Also check whether the API terms say anything about keeping stored
 data after the service ends.
+
+- **Back up the files and `state.sqlite` together, as one snapshot**, taken while no ingest is
+  running (the run lock shows it), copying the database with SQLite's backup API
+  (`sqlite3 state.sqlite ".backup ..."`) rather than as a plain file. Use storage that keeps
+  old versions.
+- **A quick file check at the start of every ingest run** (built 2026-12-17,
+  `backfill.check_done_files`). Before it, a `done` job was never checked against disk again:
+  only newly planned jobs looked for their file. So if files went missing while `state.sqlite`
+  survived (a folder deleted or moved, or files and database restored from different times),
+  the jobs still said `done`, `ingest status` reported everything saved and nothing was fetched
+  again. The check: before planning, confirm each `done` job's files exist (0.8 seconds for
+  59,664 jobs on 2026-12-17, none missing); any that are missing go back to `pending`, with a
+  warning naming them, and the run exits with 1 so it gets noticed. Existence only: it doesn't parse files, so a damaged file isn't
+  caught. That's rare, since files are moved into place only after their checks pass. A full
+  `ingest verify` that parses every file and reruns the fetch-time checks (about 10–60
+  seconds) is left until a restore needs it.
+- **Silver catches gaps too:** a staging test that every played match from
+  `detail_first_season` has a file for each detail kind. Empty responses are saved as files,
+  so a missing file always means missing, never empty.
 
 ## Later, only when needed: staging and production
 

@@ -2,6 +2,7 @@
 a fake clock: no network, no real token."""
 import copy
 import json
+import shutil
 import sqlite3
 from datetime import timedelta
 from pathlib import Path
@@ -107,6 +108,7 @@ def test_second_run_plans_nothing_new_and_fetches_nothing(cfg, clock):
     r = run(cfg, api, clock)
     assert r.requests_made == 2 and api.detail_calls() == []
     assert sum(r.detail.new_jobs.values()) == 0
+    assert r.missing == []
 
 
 def test_empty_responses_are_done_and_counted_as_empty(cfg, clock):
@@ -152,6 +154,54 @@ def test_a_damaged_detail_file_is_fetched_again(cfg, clock):
     api = FakeApi(*detail_data())
     run(cfg, api, clock)
     assert [event_of(u) for u in api.detail_calls()] == [210_001]
+
+
+def test_a_done_job_whose_file_is_deleted_is_fetched_again(cfg, clock):
+    run(cfg, FakeApi(*detail_data(), empty={120_000}), clock)
+    (bronze(cfg) / "stats/2/21/210001.json").unlink()
+    (bronze(cfg) / "incidents/1/12/120000.json").unlink()             # an empty response's file counts too
+    api = FakeApi(*detail_data(), empty={120_000})
+    r = run(cfg, api, clock)
+    assert sorted(r.missing) == ["incidents 1/12/120000", "stats 2/21/210001"]
+    assert sorted(api.detail_calls()) == sorted(u for u in api.calls if "/120000/incidents/" in u or "/210001/stats/" in u)
+    assert len(api.detail_calls()) == 2 and r.requests_made == 2 + 2
+    assert (bronze(cfg) / "stats/2/21/210001.json").is_file()
+    assert detail_jobs(cfg)[("incidents", "1/12/120000")] == ("done", "empty")
+    assert run(cfg, FakeApi(*detail_data()), clock).missing == []      # fixed: nothing missing next time
+
+
+def test_a_deleted_season_folder_is_fetched_again_and_its_detail_left_alone(cfg, clock):
+    run(cfg, FakeApi(*detail_data()), clock)
+    shutil.rmtree(bronze(cfg) / "events/1/12")
+    api = FakeApi(*detail_data())
+    r = run(cfg, api, clock)
+    assert r.missing == ["season 1/12"]
+    assert len(api.season_calls(12)) == 1 and api.detail_calls() == []   # one page; detail files are all there
+    assert (bronze(cfg) / "events/1/12/page_0001.json").is_file()
+
+
+def test_one_missing_page_makes_the_season_pending_again(cfg, clock):
+    cfg.raw["bsd"]["page_size"] = 2                                    # season 12 has 4 events: 2 pages
+    run(cfg, FakeApi(*detail_data()), clock)
+    (bronze(cfg) / "events/1/12/page_0002.json").unlink()
+    api = FakeApi(*detail_data())
+    r = run(cfg, api, clock)
+    assert r.missing == ["season 1/12"]
+    assert len(api.season_calls(12)) == 2
+    assert sorted(p.name for p in (bronze(cfg) / "events/1/12").iterdir()) == ["page_0001.json", "page_0002.json"]
+
+
+def test_missing_files_outside_the_filters_wait_for_a_run_that_covers_them(cfg, clock):
+    run(cfg, FakeApi(*detail_data()), clock)
+    (bronze(cfg) / "stats/2/21/210001.json").unlink()
+    api = FakeApi(*detail_data())
+    r = run(cfg, api, clock, season_years=[2024])
+    assert r.missing == ["stats 2/21/210001"] and api.detail_calls() == []
+    assert detail_jobs(cfg)[("stats", "2/21/210001")] == ("pending", None)
+    assert bsd.status(cfg, now=clock.now).leagues[1].detail["stats"].pending == 1
+    api = FakeApi(*detail_data())
+    r = run(cfg, api, clock)
+    assert r.missing == [] and [event_of(u) for u in api.detail_calls()] == [210_001]
 
 
 def test_the_budget_stops_match_detail_and_the_next_day_continues(cfg, clock):
